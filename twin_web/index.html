@@ -396,10 +396,12 @@
 
     <h2>模型控制</h2>
     <div class="field"><span class="flabel">模型服务</span><input id="polAddr" class="grow" spellcheck="false" value="172.16.230.65:8100"></div>
-    <div class="field"><span class="flabel">任务描述</span><input id="polTask" class="grow" spellcheck="false" value="put the red cube on the plate"></div>
+    <div class="field"><span class="flabel">任务描述</span><input id="polTask" class="grow" spellcheck="false" value="put the red cube on the plate"><button id="polVoice">按住说话</button></div>
+    <div id="polVoiceInfo" class="muted" style="font-size:12.5px"></div>
     <div class="range" title="模型一次给 15 步（1 秒）动作，执行这么多步就拿新画面再问一次（越小越跟得上画面，越大越平滑）"><span>执行几步再问</span><input id="polReplan" type="range" autocomplete="off" min="2" max="15" step="1" value="8"><span><span id="polReplanVal"></span> 步</span></div>
     <div class="range" title="跑到这么久自动停（示范一条约 12~18 秒）"><span>最长时间</span><input id="polMax" type="range" autocomplete="off" min="10" max="90" step="5" value="40"><span><span id="polMaxVal"></span> 秒</span></div>
     <div class="btns"><button id="polRaw" title="开着时去掉工作范围框、高度下限、目标跳太远就停、夹空就停，关节限速放宽到 90 °/s；防撞桌、防自撞、关节限位照样管。每次打开网页都是关的">解除限制：关</button></div>
+    <div class="jrow"><label title="夹着东西松手后再跑 1.5 秒就停（示范也是松手后约 1.2 秒结束）；不勾就手动停或跑满最长时间"><input id="polAuto" type="checkbox" checked> 放下后自动结束</label><label title="模型控制正常结束（放下后自动结束）后回到初始位姿；手动停止、出错不回，要点“回初始位姿”"><input id="polHome" type="checkbox" checked> 做完回初始位姿</label></div>
     <div class="btns"><button id="polTest" title="连一下模型服务、用现在的画面问一次，机械臂不动">测试连接</button>
       <button id="polStart" class="primary">开始（模型控制）</button><button id="polStop">停止</button></div>
     <div id="polInfo" class="muted" style="font-size:12.5px">—</div>

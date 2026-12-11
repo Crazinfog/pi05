@@ -539,6 +539,20 @@ function onMessage(m) {
     $('polInfo').className = m.ok ? 'ok' : 'bad';
     $('polInfo').textContent = m.text;
     if (m.done || !m.ok) { $('solveinfo').className = m.ok ? 'ok' : 'bad'; $('solveinfo').textContent = m.text; }
+  } else if (m.type === 'voice') {
+    // 按住说话：rec 是“开始录”的回执；松开后回来 zh（听到的中文）+ en（英文翻译）
+    if (m.rec && m.ok) return;
+    voicePending = false;
+    if (m.en) {
+      $('polTask').value = m.en; polStore('polTask', m.en);
+      $('polVoiceInfo').className = 'ok';
+      $('polVoiceInfo').textContent = `听到：${m.zh}  →  ${m.en}`;
+      if (startAfterVoice) send({ type: 'policy_start', ...polCfg() });      // 识别还在跑时就按了 Enter：现在开始
+    } else {
+      $('polVoiceInfo').className = 'bad';
+      $('polVoiceInfo').textContent = m.error || m.text || (m.silent ? '没听到声音，离麦克风近一点再说' : '没识别出来，再说一遍');
+    }
+    startAfterVoice = false;
   } else if (m.type === 'msg') {
     $('planinfo').className = 'muted';
     $('planinfo').textContent = m.text;
@@ -1712,7 +1726,7 @@ function polCfg() {
   polStore('polAddr', $('polAddr').value.trim());
   polStore('polTask', $('polTask').value.trim());
   return { addr: $('polAddr').value.trim(), task: $('polTask').value.trim(), replan: +$('polReplan').value, max_s: +$('polMax').value,
-           raw: polRaw };
+           raw: polRaw, auto_end: $('polAuto').checked, go_home: $('polHome').checked };
 }
 $('polTest').addEventListener('click', () => {
   $('polInfo').className = '';
@@ -1729,3 +1743,47 @@ $('polRaw').addEventListener('click', () => { polRaw = !polRaw; polRawShow(); })
 polRawShow();
 $('polStart').addEventListener('click', () => send({ type: 'policy_start', ...polCfg() }));
 $('polStop').addEventListener('click', () => send({ type: 'stop' }));
+
+// ---- 按住说话：.65 服务端用 USB 麦克风录 → Whisper 识别中文并翻译成英文 → 填进任务描述 ----
+let voiceHeld = false, voicePending = false, startAfterVoice = false;   // voicePending：已松开、识别结果还没回来
+function voiceDown(e) {
+  e.preventDefault();                               // 不抢输入框焦点、不选中文字
+  if (voiceHeld) return;
+  voiceHeld = true;
+  $('polVoice').classList.add('on');
+  $('polVoice').textContent = '正在听……松开结束';
+  $('polVoiceInfo').className = '';
+  $('polVoiceInfo').textContent = '正在听，说完松开';
+  send({ type: 'voice_start' });
+}
+function voiceUp() {
+  if (!voiceHeld) return;
+  voiceHeld = false;
+  voicePending = true;
+  $('polVoice').classList.remove('on');
+  $('polVoice').textContent = '按住说话';
+  $('polVoiceInfo').textContent = '正在识别翻译……';
+  send({ type: 'voice_stop' });
+}
+$('polVoice').addEventListener('mousedown', voiceDown);
+$('polVoice').addEventListener('touchstart', voiceDown, { passive: false });
+window.addEventListener('mouseup', voiceUp);
+window.addEventListener('touchend', voiceUp);
+window.addEventListener('touchcancel', voiceUp);
+window.addEventListener('blur', voiceUp);           // 按着的时候切走了也要停录
+// 键盘 I 键 = 按住说话（按住 I 录，松开停）；焦点在输入框里打字时不触发。用 e.code：中文输入法下也认物理按键
+window.addEventListener('keydown', (e) => {
+  if (e.code !== 'KeyI' || e.repeat) return;
+  if (e.target.closest?.('input,select,textarea') || e.metaKey || e.ctrlKey || e.altKey) return;
+  voiceDown(e);
+});
+window.addEventListener('keyup', (e) => { if (e.code === 'KeyI') voiceUp(); });
+// Enter 键 = “开始（模型控制）”：说完松开 I，再按 Enter 就开始。识别结果还没回来时按的 Enter 不丢，识别完自动开始
+window.addEventListener('keydown', (e) => {
+  if (e.code !== 'Enter' || e.repeat || e.metaKey || e.ctrlKey || e.altKey) return;
+  if (voiceHeld) return;                                                    // 还按着 I 在录：先松开
+  if (e.target === $('polTask')) e.target.blur();                           // 改完任务描述直接回车也能开始
+  else if (e.target.closest?.('input,select,textarea,button')) return;      // 其他输入框 / 按钮上的 Enter 不抢（按钮自己会响应）
+  if (voicePending) { startAfterVoice = true; $('polVoiceInfo').textContent = '正在识别翻译……识别完自动开始'; return; }
+  send({ type: 'policy_start', ...polCfg() });
+});

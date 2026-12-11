@@ -146,6 +146,7 @@ class Twin:
         except (OSError, ValueError):
             self.rec_cfg = dict(REC_DEFAULT)
         self.policy_runner = None            # π0.5 模型控制真机（policy_run.PolicyRunner），用到时才建
+        self.voice = None                    # 按住说话（voice.Voice）：.65 上的 USB 麦克风录音 → whisper 识别翻译，用到时才建
         threading.Thread(target=self._follow_loop, daemon=True).start()
 
     def policy(self):
@@ -830,7 +831,7 @@ class Twin:
         if ret != 0 or ret2 != 0 or now != (1 if real else 0):
             return f"切换失败（错误码 {ret}/{ret2}），去示教器里手动切"
         self.real = real
-        tp.HOME_SPEED = 10 if real else 20
+        tp.HOME_SPEED = 20 if real else 20
         self.robot.q_cmd = None
         return "已切到真实模式：机械臂会真的动" if real else "已切到仿真模式：真机不动"
 
@@ -1933,6 +1934,20 @@ def make_app(twin):
         await ws.send_str(to_json(config_msg()))
         await ws.send_str(to_json(rec_msg()))
         loop = asyncio.get_running_loop()
+
+        def start_home():
+            # 放到后台线程里走，不等它：走的过程中这个网页发来的急停、停止也能马上处理（“回初始位姿”按钮和模型控制做完后共用）
+            def go_home():
+                twin.status, twin.homing = "回初始位姿中", True
+                try:
+                    with twin.lock:
+                        twin.robot.home()
+                finally:
+                    twin.homing = False
+                twin.status = "空闲"
+                asyncio.run_coroutine_threadsafe(broadcast({"type": "msg", "text": "回初始位姿结束"}), loop)
+            threading.Thread(target=go_home, daemon=True).start()
+
         try:
             async for msg in ws:
                 if msg.type != WSMsgType.TEXT:
@@ -2257,14 +2272,38 @@ def make_app(twin):
                             twin.set_follow(False)
                         twin.jog_on = False
                         cfg = {k: m.get(k) for k in ("addr", "task", "replan", "max_s", "raw", "auto_end")}
+                        go_home = bool(m.get("go_home"))     # 现在就取出来：回调触发时 m 已经是后来的消息了
 
                         def pol_done(status, log_dir):
                             for mm in ({"type": "policy", "ok": status.startswith("模型控制结束"), "text": status, "done": True},
                                        {"type": "done", "status": status, "log": log_dir}):
                                 asyncio.run_coroutine_threadsafe(broadcast(mm), loop)
+                            if go_home and status.startswith("模型控制结束"):
+                                start_home()     # 只有放下后自动结束（任务完成）才回；手动停止、出错不回
                         threading.Thread(target=twin.policy().run, args=(cfg, pol_done), daemon=True).start()
                         reply = {"type": "policy", "ok": True,
                                  "text": "开始：连模型服务、先问一次（服务刚起来时要十几秒），之后机械臂开始动。停：空格 / “停止” / 急停"}
+                elif kind == "voice_start":
+                    # 按住说话：在 .65 服务端用 USB 麦克风录（voice.py），不靠浏览器录音
+                    if twin.voice is None:
+                        import voice
+                        twin.voice = voice.Voice()
+                    ok, text = await loop.run_in_executor(None, twin.voice.start)
+                    reply = {"type": "voice", "rec": True, "ok": ok, "text": text}
+                elif kind == "voice_stop":
+                    # 松开：停录，发给 whisper 容器（127.0.0.1:8200）识别中文并翻译成英文，网页填进任务描述
+                    if twin.voice is None:
+                        reply = {"type": "voice", "ok": False, "text": "没有在录"}
+                    else:
+                        data, why = await loop.run_in_executor(None, twin.voice.stop)
+                        if data is None:
+                            reply = {"type": "voice", "ok": False, "text": why}
+                        else:
+                            try:
+                                res = await loop.run_in_executor(None, twin.voice.transcribe, data)
+                            except Exception as e:
+                                res = {"error": f"识别服务没回应（.65 上 bash ~/libw/voice/start_whisper.sh）：{e}"}
+                            reply = {"type": "voice", **res}
                 elif kind == "stop":
                     twin.stop_flag = True
                     twin.jog_on = False
@@ -2297,17 +2336,7 @@ def make_app(twin):
                     elif twin.drag_on:
                         reply = {"type": "msg", "text": "拖动示教开着，先关掉再回初始位姿"}
                     elif not twin.executing:
-                        def go_home():
-                            twin.status, twin.homing = "回初始位姿中", True
-                            try:
-                                with twin.lock:
-                                    twin.robot.home()
-                            finally:
-                                twin.homing = False
-                            twin.status = "空闲"
-                            asyncio.run_coroutine_threadsafe(broadcast({"type": "msg", "text": "回初始位姿结束"}), loop)
-                        # 放到后台线程里走，不等它：走的过程中这个网页发来的急停、停止也能马上处理
-                        threading.Thread(target=go_home, daemon=True).start()
+                        start_home()
                         reply = {"type": "msg", "text": "正在回初始位姿……（随时可以急停）"}
                 elif kind == "gripper":
                     with twin.lock:
@@ -2366,7 +2395,7 @@ def main():
     if args.real:
         if input("真实模式下机械臂会真的动，手放在急停旁边。输入 yes 继续：") != "yes":
             raise SystemExit("已取消")
-        tp.HOME_SPEED = 10          # 和 teleop 一样：真实模式下回初始位姿慢一半
+        tp.HOME_SPEED = 20          # 和 teleop 一样：真实模式下回初始位姿慢一半
     robot = OfflineRobot() if args.offline else tp.RealmanRobot(args.ip, args.port, real=args.real, home=False)
     twin = Twin(robot, args.real)
     if not args.no_camera:
