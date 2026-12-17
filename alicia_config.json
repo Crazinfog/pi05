@@ -1,0 +1,37 @@
+{
+  "port": "auto",
+  "mode": "absolute",
+  "joint_dir": [
+    1,
+    1,
+    1,
+    1,
+    -1,
+    -1
+  ],
+  "joint_offset_deg": [
+    0.0,
+    -8.3,
+    -126.7,
+    0.0,
+    180.0,
+    0.0
+  ],
+  "base_yaw_deg": 0.0,
+  "calibrated": true,
+  "align_threshold_deg": 15.0,
+  "max_speed_deg_s": 45.0,
+  "max_acc_deg_s2": 180.0,
+  "ema_alpha": 0.65,
+  "high_follow": true,
+  "high_follow_radio": 500,
+  "sync_gripper": true,
+  "gripper_mode": "analog",
+  "gripper_close_thresh": 0.4,
+  "gripper_open_thresh": 0.6,
+  "trigger_open": 1000.0,
+  "trigger_close": 0.0,
+  "require_handle_sync_btn": true,
+  "show_leader_3d": true,
+  "show_leader_real_3d": true
+}

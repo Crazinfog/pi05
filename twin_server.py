@@ -33,6 +33,7 @@ from aiohttp import WSMsgType, web
 from scipy.spatial.transform import Rotation as R
 from scipy.spatial.transform import RotationSpline, Slerp
 
+import alicia_teleop
 import teleop as tp
 
 import warnings
@@ -147,6 +148,8 @@ class Twin:
             self.rec_cfg = dict(REC_DEFAULT)
         self.policy_runner = None            # π0.5 模型控制真机（policy_run.PolicyRunner），用到时才建
         self.voice = None                    # 按住说话（voice.Voice）：.65 上的 USB 麦克风录音 → whisper 识别翻译，用到时才建
+        self.model_mgr = None                # 网页内 π0.5 / Whisper 模型容器管理（model_mgr.ModelManager）
+        self.alicia = alicia_teleop.AliciaTeleopController(self)
         threading.Thread(target=self._follow_loop, daemon=True).start()
 
     def policy(self):
@@ -820,6 +823,8 @@ class Twin:
             return "离线模拟不能切换"
         if self.executing:
             return "正在执行轨迹，先停下再切换"
+        if getattr(self, "alicia", None) is not None:
+            self.alicia.set_enabled(False)
         if self.follow_on:
             self.set_follow(False)
         self.jog_on = False
@@ -842,6 +847,8 @@ class Twin:
             return "离线模拟不能拖动示教"
         if on and self.executing:
             return "正在执行轨迹，先停下再拖"
+        if on and getattr(self, "alicia", None) is not None:
+            self.alicia.set_enabled(False)
         if on and self.follow_on:
             self.set_follow(False)
         self.jog_on = False
@@ -863,6 +870,8 @@ class Twin:
             return "正在执行轨迹，先停下再开跟随"
         if on and self.drag_on:
             return "拖动示教开着，先关掉再开跟随"
+        if on and getattr(self, "alicia", None) is not None:
+            self.alicia.set_enabled(False)
         st = self.robot.read_state()
         if on and st is None:
             return "还没读到实际状态"
@@ -1880,11 +1889,18 @@ def make_app(twin):
                                  "jog_on": twin.jog_on,
                                  "recording": (len(twin.recorder.frames) / 15.0) if twin.recorder is not None and twin.recorder.running else None,
                                  "cam_problem": twin.cams_problem(),
-                                 "policy": twin.policy_runner.info if twin.policy_runner is not None and twin.policy_runner.running else None})
+                                 "policy": twin.policy_runner.info if twin.policy_runner is not None and twin.policy_runner.running else None,
+                                 "alicia": twin.alicia.status_dict(list(map(float, st[1])) if st else None)})
             await asyncio.sleep(0.1)
 
     async def on_startup(app):
         loop_holder["loop"] = asyncio.get_running_loop()
+        import model_mgr
+        def on_model_change(snap):
+            lp = loop_holder.get("loop")
+            if lp is not None and clients:
+                asyncio.run_coroutine_threadsafe(broadcast(snap), lp)
+        twin.model_mgr = model_mgr.ModelManager(on_change=on_model_change)
         app["state_task"] = asyncio.create_task(state_loop(app))
 
     async def index(request):
@@ -1933,6 +1949,8 @@ def make_app(twin):
         clients.add(ws)
         await ws.send_str(to_json(config_msg()))
         await ws.send_str(to_json(rec_msg()))
+        if twin.model_mgr is not None:
+            await ws.send_str(to_json(twin.model_mgr.status()))
         loop = asyncio.get_running_loop()
 
         def start_home():
@@ -2173,6 +2191,7 @@ def make_app(twin):
                     if twin.rec_cfg.get("on") and twin.cams_problem():
                         await ws.send_str(to_json(rec_msg(f"{twin.cams_problem()}：录不全两路画面，没有执行（检查相机线，恢复画面后再点执行）")))
                         continue
+                    twin.alicia.set_enabled(False)
                     if twin.follow_on:
                         twin.set_follow(False)
                     # 用预览时的同一个随机种子，执行的就是预览看到的那条轨迹（起点扰动也一样）
@@ -2268,6 +2287,7 @@ def make_app(twin):
                     if why:
                         reply = {"type": "policy", "ok": False, "text": f"没有开始：{why}"}
                     else:
+                        twin.alicia.set_enabled(False)
                         if twin.follow_on:
                             twin.set_follow(False)
                         twin.jog_on = False
@@ -2302,11 +2322,38 @@ def make_app(twin):
                             try:
                                 res = await loop.run_in_executor(None, twin.voice.transcribe, data)
                             except Exception as e:
-                                res = {"error": f"识别服务没回应（.65 上 bash ~/libw/voice/start_whisper.sh）：{e}"}
+                                res = {"error": f"识别服务没回应（请先在网页点击“启动语音”）：{e}"}
                             reply = {"type": "voice", **res}
+                elif kind == "model_status":
+                    if twin.model_mgr is not None:
+                        reply = await loop.run_in_executor(None, twin.model_mgr.refresh, False)
+                elif kind == "model_start":
+                    if twin.model_mgr is not None:
+                        ok, text = await loop.run_in_executor(None, twin.model_mgr.start_policy, m.get("model_id"))
+                        await broadcast(twin.model_mgr.status())
+                        reply = {"type": "policy", "ok": ok, "text": text}
+                elif kind == "model_stop":
+                    if twin.model_mgr is not None:
+                        if twin.policy_runner is not None and twin.policy_runner.running:
+                            twin.stop_flag = True
+                            await asyncio.sleep(0.5)
+                        ok, text = await loop.run_in_executor(None, twin.model_mgr.stop_policy)
+                        await broadcast(twin.model_mgr.status())
+                        reply = {"type": "policy", "ok": ok, "text": text}
+                elif kind == "whisper_start":
+                    if twin.model_mgr is not None:
+                        ok, text = await loop.run_in_executor(None, twin.model_mgr.start_whisper)
+                        await broadcast(twin.model_mgr.status())
+                        reply = {"type": "voice", "ok": ok, "text": text, "status_msg": True}
+                elif kind == "whisper_stop":
+                    if twin.model_mgr is not None:
+                        ok, text = await loop.run_in_executor(None, twin.model_mgr.stop_whisper)
+                        await broadcast(twin.model_mgr.status())
+                        reply = {"type": "voice", "ok": ok, "text": text, "status_msg": True}
                 elif kind == "stop":
                     twin.stop_flag = True
                     twin.jog_on = False
+                    twin.alicia.set_enabled(False)
                 elif kind == "jog":
                     why = twin.jog_pose(m["pos"], m["quat"])
                     if why:
@@ -2315,6 +2362,7 @@ def make_app(twin):
                     # 急停：不等锁、不排队（用单独的连接发），同时让执行和跟随的循环停下
                     twin.stop_flag = True
                     twin.follow_on = twin.jog_on = False
+                    twin.alicia.set_enabled(False)
                     ret = await loop.run_in_executor(None, twin.robot.emergency_stop)
                     twin.estopped = True
                     twin.status = "急停中"
@@ -2328,6 +2376,7 @@ def make_app(twin):
                     twin.status = "空闲" if ok else "解除急停失败"
                     reply = {"type": "msg", "text": "已解除急停" if ok else "解除急停失败，去示教器里解除"}
                 elif kind == "home":
+                    twin.alicia.set_enabled(False)
                     if twin.follow_on:
                         twin.set_follow(False)
                     twin.jog_on = False
@@ -2352,6 +2401,25 @@ def make_app(twin):
                     else:
                         ok = await loop.run_in_executor(None, g.restart)
                         reply = {"type": "msg", "text": "夹爪重启好了" if ok else g.health()[1]}
+                elif kind == "alicia_enable":
+                    text = await loop.run_in_executor(None, twin.alicia.set_enabled, bool(m.get("on")))
+                    reply = {"type": "msg", "text": text}
+                elif kind == "alicia_config":
+                    text = await loop.run_in_executor(None, twin.alicia.update_config, m.get("cfg", {}))
+                    reply = {"type": "msg", "text": text}
+                elif kind == "alicia_calibrate":
+                    _ok, text = await loop.run_in_executor(None, twin.alicia.calibrate_here)
+                    reply = {"type": "msg", "text": text}
+                elif kind == "alicia_torque":
+                    _ok, text = await loop.run_in_executor(None, twin.alicia.set_leader_torque, bool(m.get("on")))
+                    reply = {"type": "msg", "text": text}
+                elif kind == "alicia_align_move":
+                    def align_done(status, log_path):
+                        asyncio.run_coroutine_threadsafe(
+                            broadcast({"type": "done", "goto": True, "status": status, "log": log_path}), loop
+                        )
+                    _ok, text = await loop.run_in_executor(None, twin.alicia.align_eco_to_leader, align_done)
+                    reply = {"type": "msg", "text": text}
                 elif kind == "save":
                     os.makedirs(TEMPLATE_DIR, exist_ok=True)
                     name = "".join(ch for ch in m["name"] if ch.isalnum() or ch in "-_") or "template"
@@ -2413,6 +2481,9 @@ def main():
             threading.Thread(target=twin.watch_cameras, daemon=True).start()
         except Exception as e:             # 相机没接或打不开：网页其他功能照常用
             print(f"[相机] 没打开相机（{e}）")
+    import signal
+    if hasattr(signal, "SIGHUP"):
+        signal.signal(signal.SIGHUP, lambda *_: os.kill(os.getpid(), signal.SIGTERM))
     print(f"打开浏览器：http://<这台电脑的 IP>:{args.web_port}（Orin 是 172.16.230.23；本机用 http://localhost:{args.web_port}），Ctrl+C 退出")
     try:
         web.run_app(make_app(twin), host="0.0.0.0", port=args.web_port, print=None)
@@ -2423,7 +2494,10 @@ def main():
             twin.scene.cam.close()
         if twin.wrist is not None:
             twin.wrist.close()
+        twin.alicia.close()
         robot.close()
+        if twin.model_mgr is not None:
+            twin.model_mgr.shutdown()
 
 
 if __name__ == "__main__":

@@ -237,6 +237,28 @@
   #camBox .cross.v { top: 0; bottom: 0; left: 50%; width: 1px; }
   #camBox.big { position: fixed; left: 16px; top: 16px; width: min(calc(100vw - 480px), calc((100vh - 32px) * 4 / 3)); z-index: 50; cursor: zoom-out;
                 box-shadow: 0 10px 40px rgba(0, 0, 0, 0.35); }
+
+  /* 示教臂遥操作对比与状态徽章 */
+  .aliciabadge { border-radius: 980px; padding: 3px 10px; font-size: 12.5px; font-weight: 600; cursor: pointer;
+                 pointer-events: auto; white-space: nowrap; background: var(--row); color: var(--muted); }
+  .aliciabadge.ready { background: rgba(52,199,89,.16); color: var(--ok); }
+  .aliciabadge.controlling { background: rgba(0,113,227,.16); color: var(--accent); animation: recblink 1.4s ease-in-out infinite; }
+  .aliciabadge.warn { background: rgba(255,149,0,.18); color: var(--warn); }
+  .aliciabadge.bad { background: var(--bad-soft); color: var(--bad); }
+  .alicia-banner { padding: 9px 12px; border-radius: var(--radius-s); font-size: 13px; font-weight: 600; line-height: 1.4; }
+  .alicia-banner.ok { background: rgba(52,199,89,.14); color: var(--ok); }
+  .alicia-banner.controlling { background: rgba(0,113,227,.14); color: var(--accent); }
+  .alicia-banner.warn { background: rgba(255,149,0,.16); color: var(--warn); }
+  .alicia-banner.bad { background: var(--bad-soft); color: var(--bad); }
+  .alicia-pills { display: flex; flex-wrap: wrap; gap: 6px; }
+  .alicia-tbl { width: 100%; border-collapse: collapse; font-size: 12px; font-variant-numeric: tabular-nums; }
+  .alicia-tbl th, .alicia-tbl td { padding: 4px 4px; border-bottom: 1px solid var(--hair); text-align: right; white-space: nowrap; }
+  .alicia-tbl th:first-child, .alicia-tbl td:first-child { text-align: left; font-weight: 600; color: var(--muted); }
+  .alicia-tbl th:last-child, .alicia-tbl td:last-child { text-align: center; }
+  .alicia-tbl th { color: var(--muted); font-weight: 500; font-size: 11.5px; }
+  .alicia-delta { display: inline-block; padding: 1px 6px; border-radius: 6px; font-weight: 600; }
+  .alicia-delta.ok { background: rgba(52,199,89,.14); color: var(--ok); }
+  .alicia-delta.bad { background: var(--bad-soft); color: var(--bad); }
 </style>
 <script type="importmap">{ "imports": { "three": "./vendor/three.module.js" } }</script>
 </head>
@@ -251,6 +273,7 @@
         <span id="recRun" class="recrun" hidden><img id="recThumb" alt="" title="这一条开头的第三视角画面"><span id="recRunText"></span>
           <button id="hudBad" title="这条没做成：挪进存储路径里的 _废弃 文件夹，不算进数据集，下一条还用这个编号">失败</button></span>
         <span id="recToast" class="rectoast" hidden></span>
+        <span id="aliciaBadge" class="aliciabadge" hidden title="点击打开示教臂遥操作面板"></span>
         <button id="hudStop" class="danger" title="和“机械臂”那一节的急停一样">急停</button></div>
       <div id="solveinfo" class="muted">拖动夹爪上的控件；模型显示机械臂会摆成什么样</div>
     </div>
@@ -278,6 +301,66 @@
       <label title="黄线：夹爪竖直抓方块够得着的范围（摆方块、盘子都放在里面）；字母是分区，每条换一格摆；红色：初始位姿时手臂挡住、相机看不见；白线：两张桌子的接缝"><input id="camZones" type="checkbox"> 显示工作区</label>
       <span id="camInfo" class="muted">打开这一节就开始刷新</span></div>
     <div class="muted" style="font-size:12px">调相机位置用：机械臂常干活的区域（底座前方约 25~65 cm、左右各 40 cm）整块要在画面里，夹爪也要在画面里；斜着往下看（约 45°）最好，夹具夹牢，标定完就别再动</div>
+    <h2>示教臂遥操作</h2>
+    <div class="alicia-pills">
+      <span id="aliciaConn" class="pill">示教臂：检测中…</span>
+      <span id="aliciaHandle" class="pill">按键：—</span>
+      <span id="aliciaGrip" class="pill">扳机：—</span>
+      <span id="aliciaTemp" class="pill">温度：—</span>
+    </div>
+    <div id="aliciaBanner" class="alicia-banner warn">等待示教臂与 ECO65 数据…</div>
+    <div id="aliciaHint" class="muted" style="font-size:12px"></div>
+    <div class="btns">
+      <button id="aliciaToggle" class="primary">开启遥操</button>
+      <button id="aliciaCalib" title="把两臂当前姿势设为 1:1 映射零位基准（建议先摆到大致一致再点）">标定当前姿态对齐</button>
+      <button id="aliciaAlignMove" title="用慢速安全轨迹把 ECO65 关节移到示教臂当前映射目标">慢速对齐 ECO65</button>
+    </div>
+    <div class="btns">
+      <button id="aliciaUnlock" title="卸力以便手动拖动（松手会下坠，先扶住握把）">示教臂卸力</button>
+      <button id="aliciaLock" title="上电保持当前姿势">示教臂锁止</button>
+      <button id="aliciaResetUrdf" title="恢复根据 Alicia-DL (UR) 与 ECO65 官方 URDF 计算的默认映射参数">恢复默认映射</button>
+    </div>
+    <table class="alicia-tbl">
+      <thead><tr><th>轴</th><th>ECO65</th><th>示教臂</th><th>映射目标</th><th>差值 Δ</th><th>反向</th></tr></thead>
+      <tbody id="aliciaTable"></tbody>
+    </table>
+    <div class="field"><span class="flabel">映射模式</span>
+      <select id="aliciaMode" class="grow">
+        <option value="absolute">绝对 1:1（需对齐后进入）</option>
+        <option value="relative">相对离合（点按左键从当前姿态同步）</option>
+      </select>
+    </div>
+    <div class="field"><span class="flabel">底座朝向</span>
+      <select id="aliciaBaseYaw" class="grow" title="示教臂底座相对 ECO65 底座在桌面上的水平摆放偏角">
+        <option value="180">180°（与 ECO65 反向摆放）</option>
+        <option value="0">0°（与 ECO65 同向摆放）</option>
+        <option value="90">+90°（逆时针转 90°）</option>
+        <option value="-90">-90°（顺时针转 90°）</option>
+      </select>
+    </div>
+    <div class="field"><span class="flabel">夹爪扳机</span>
+      <select id="aliciaGripMode" class="grow" title="选择示教臂扳机控制知行夹爪的方式">
+        <option value="threshold">阈值触发（捏下全合 / 松开全张）</option>
+        <option value="toggle">点按翻转（捏一下切换开/合）</option>
+        <option value="analog">线性开度（按扳机行程比例）</option>
+      </select>
+    </div>
+    <div class="jrow">
+      <label title="安全开关：仅当示教臂握把左键同步开启时才驱动 ECO65"><input id="aliciaBtnReq" type="checkbox" checked> 使用握把左键开关</label>
+      <label title="实验性：125Hz 高跟随透传（已配软启动和加速度限制）；默认推荐关闭（50Hz 低跟随更安静平顺，不受系统抖动影响）"><input id="aliciaHighFollow" type="checkbox"> 高跟随模式 (125Hz)</label>
+      <label title="示教臂扳机同步控制知行夹爪开合"><input id="aliciaSyncGrip" type="checkbox" checked> 同步知行夹爪</label>
+      <label title="在 ECO65 旁以官方模型实时显示示教臂当前真实物理姿态"><input id="aliciaShowReal3D" type="checkbox" checked> 显示真实示教臂 3D 模型</label>
+      <label title="在 ECO65 上叠加显示示教臂映射出的目标虚影"><input id="aliciaShow3D" type="checkbox" checked> ECO65 上叠加映射虚影</label>
+    </div>
+    <div class="range"><span>对齐阈值</span><input id="aliciaThresh" type="range" autocomplete="off" min="5" max="45" step="1" value="15"><span>±<span id="aliciaThreshVal">15</span>°</span></div>
+    <div class="range" title="大臂 (J1~J3) 与手腕 (J4~J6) 分轴独立限速，手腕快转不会拖慢大臂"><span>遥操限速</span><input id="aliciaSpeed" type="range" autocomplete="off" min="20" max="140" step="5" value="90"><span>大臂 <span id="aliciaSpeedVal">90</span> / 腕 <span id="aliciaWristSpeedVal">144</span> °/s</span></div>
+    <div class="range" title="数值越大越跟手、延迟越低；略小则更柔顺滤抖"><span>跟手度</span><input id="aliciaEma" type="range" autocomplete="off" min="20" max="95" step="5" value="65"><span><span id="aliciaEmaVal">65</span> %</span></div>
+    <details class="tip"><summary>使用说明</summary><div>
+      1. 默认已加载 <b>URDF 理论映射</b>：打开页面即可同时看到 <b>旁边黑色示教臂真实模型</b> 与 <b>ECO65 上的橙/绿色映射虚影</b>（半透明蓝影为 ECO65 当前实际姿态）。<br>
+      2. 握把左右键均为<b>点按切换开关</b>：按一下左键开启同步（再按一下关闭并停机）；按一下右圆键锁止示教臂姿态（再按一下卸力松开）。<br>
+      3. 默认使用 <b>50Hz 低跟随 + 软启动/加速度限制</b>（起停安静不冲击电机）；若需更低延迟可勾选“高跟随模式 (125Hz)”。
+    </div></details>
+
     <h2>相机外参标定</h2>
     <div id="calibInfo" class="muted" style="font-size:12.5px">—</div>
     <div class="muted" style="font-size:12px">① 棋盘格平放在桌上、机械臂够得着的地方，尽量放在画面中间（离夹爪近、看起来大一点更准），机械臂先挪开别挡住，点“识别棋盘格”（要几秒，画面上会标出 1~4 号角）；
@@ -395,7 +478,14 @@
     <ul id="problems"></ul>
 
     <h2>模型控制</h2>
-    <div class="field"><span class="flabel">模型服务</span><input id="polAddr" class="grow" spellcheck="false" value="172.16.230.65:8100"></div>
+    <div class="field"><span class="flabel">策略模型</span><select id="polModel" class="grow"><option value="put_stack_v1/4999">put_stack_v1/4999（放盘子 + 叠方块 · 5000 步）</option></select></div>
+    <div class="btns">
+      <button id="polSrvStart" class="primary">启动模型</button>
+      <button id="polSrvStop" disabled>关闭模型</button>
+      <button id="whisperToggle">启动语音</button>
+    </div>
+    <div id="polSrvInfo" class="muted" style="font-size:12.5px">策略模型：检测中… · 语音：检测中…</div>
+    <div class="field"><span class="flabel">模型服务</span><input id="polAddr" class="grow" spellcheck="false" value="127.0.0.1:8100"></div>
     <div class="field"><span class="flabel">任务描述</span><input id="polTask" class="grow" spellcheck="false" value="put the red cube on the plate"><button id="polVoice">按住说话</button></div>
     <div id="polVoiceInfo" class="muted" style="font-size:12.5px"></div>
     <div class="range" title="模型一次给 15 步（1 秒）动作，执行这么多步就拿新画面再问一次（越小越跟得上画面，越大越平滑）"><span>执行几步再问</span><input id="polReplan" type="range" autocomplete="off" min="2" max="15" step="1" value="8"><span><span id="polReplanVal"></span> 步</span></div>
@@ -405,7 +495,7 @@
     <div class="btns"><button id="polTest" title="连一下模型服务、用现在的画面问一次，机械臂不动">测试连接</button>
       <button id="polStart" class="primary">开始（模型控制）</button><button id="polStop">停止</button></div>
     <div id="polInfo" class="muted" style="font-size:12.5px">—</div>
-    <div class="muted" style="font-size:12px">台式机（172.16.230.65）上跑着 π0.5 模型服务（bash ~/libw/eco65/serve.sh），这里每隔几步把两路相机画面、关节角、夹爪开口和任务描述发过去，
+    <div class="muted" style="font-size:12px">策略模型（put_stack_v1/4999）和语音识别（Whisper）可以直接在上方一键启动或关闭（关闭三维示教网页/终端时会自动停掉以释放 4090 显存），无需手动在终端跑 serve.sh。这里每隔几步把两路相机画面、关节角、夹爪开口和任务描述发给模型服务，
       拿回接下来 1 秒的动作（6 个关节角＋夹爪开合），按 50 Hz 发给机械臂。图像处理和训练时完全一样；发出去的每个关节角都过一遍和执行轨迹一样的安全检查
       （限位、自碰撞、离桌面、法兰离底座、抓取中心不出工作范围），关节最快 45 °/s（仿真 90），跟不上指令、读不到状态、相机没画面、模型服务没回应就停在原地。
       用法：先“回初始位姿”（训练时每条都从初始位姿出发、夹爪张开），把方块和盘子摆在工作区里，点“开始”；空格 / “停止” / 急停都能停。
@@ -456,6 +546,6 @@
   </div>
   <div id="dock" title="点一下打开 / 关掉那一节"></div>
 </div>
-<script type="module" src="./app.js?v=20261117-home"></script>
+<script type="module" src="./app.js?v=20261214-alicia7"></script>
 </body>
 </html>

@@ -39,6 +39,25 @@ const grid = new THREE.GridHelper(1.4, 14, 0xb8bec9, 0xd3d7de);
 grid.rotation.x = Math.PI / 2;
 grid.position.set(0.35, 0, 0.0005);
 scene.add(grid);
+
+const aliciaRealMat = new THREE.MeshStandardMaterial({ color: 0x2c303a, metalness: 0.25, roughness: 0.52 });
+const aliciaRingMat = new THREE.MeshBasicMaterial({ color: 0x94a3b8, side: THREE.DoubleSide });
+const aliciaStand = new THREE.Group();
+aliciaStand.position.set(0, 0.46, 0);
+{
+  const pad = new THREE.Mesh(
+    new THREE.CylinderGeometry(0.095, 0.10, 0.004, 32),
+    new THREE.MeshStandardMaterial({ color: 0x1e222a, metalness: 0.2, roughness: 0.7 })
+  );
+  pad.rotation.x = Math.PI / 2;
+  pad.position.z = 0.002;
+  const ring = new THREE.Mesh(new THREE.RingGeometry(0.102, 0.112, 32), aliciaRingMat);
+  ring.position.z = 0.0045;
+  aliciaStand.add(pad, ring);
+}
+aliciaStand.visible = false;
+scene.add(aliciaStand);
+
 // 干活区域朝哪边（后台 config 的 home_yaw_deg，见 teleop.HOME_YAW_DEG）：桌面、网格、默认视角绕竖直轴转过去。只在第一次收到时转，
 // 之后你自己转的视角不动
 let yawApplied = false;
@@ -48,6 +67,7 @@ function applyHomeYaw(deg) {
   const a = THREE.MathUtils.degToRad(deg), rot = (v) => v.applyAxisAngle(new THREE.Vector3(0, 0, 1), a);
   rot(table.position); table.rotation.z += a;
   rot(grid.position);
+  rot(aliciaStand.position);
   rot(camera.position); rot(orbit.target);
   orbit.update();
 }
@@ -140,6 +160,47 @@ async function makeRobot(material, withGripper) {
   };
 }
 
+async function makeAliciaRobot(material) {
+  const text = await (await fetch('./robot/alicia_ur/Alicia_D_v5_6_leader_ur.urdf')).text();
+  const xml = new DOMParser().parseFromString(text, 'application/xml');
+  const nums = (s) => (s || '0 0 0').trim().split(/\s+/).map(Number);
+  const root = new THREE.Group();
+  const linkObj = { base_link: root };
+  const joints = [];
+  for (const j of xml.querySelectorAll('joint')) {
+    const o = j.querySelector('origin');
+    const xyz = nums(o ? o.getAttribute('xyz') : null), rpy = nums(o ? o.getAttribute('rpy') : null);
+    const originObj = new THREE.Group();
+    originObj.position.set(...xyz);
+    originObj.rotation.set(rpy[0], rpy[1], rpy[2], 'ZYX');
+    const jointObj = new THREE.Group();
+    originObj.add(jointObj);
+    const pName = j.querySelector('parent').getAttribute('link');
+    const cName = j.querySelector('child').getAttribute('link');
+    if (linkObj[pName]) linkObj[pName].add(originObj);
+    linkObj[cName] = jointObj;
+    if (j.getAttribute('type') === 'revolute') {
+      const axEl = j.querySelector('axis');
+      joints.push({ obj: jointObj, axis: new THREE.Vector3(...nums(axEl ? axEl.getAttribute('xyz') : '0 0 1')) });
+    }
+  }
+  for (const l of xml.querySelectorAll('link')) {
+    const mesh = l.querySelector('visual mesh');
+    if (!mesh) continue;
+    const url = './robot/alicia_ur/meshes/' + mesh.getAttribute('filename').split('/').pop();
+    loadSTL(url).then((geo) => {
+      const targetLink = linkObj[l.getAttribute('name')];
+      if (targetLink) targetLink.add(new THREE.Mesh(geo, material));
+    });
+  }
+  return {
+    root,
+    setJoints(qDeg) {
+      qDeg.forEach((q, i) => joints[i] && joints[i].obj.quaternion.setFromAxisAngle(joints[i].axis, THREE.MathUtils.degToRad(q)));
+    },
+  };
+}
+
 // 连杆夹爪合上时手指沿圆弧往前伸，指尖最多比张开时再伸出约 3 cm（和 teleop.py 的 FINGER_GAP_MM/FINGER_EXT_MM 同一张表）。
 // w：开口 0 闭合 ~ 1 全开（1 = GRIPPER_STROKE 87.5 mm）
 const GRIPPER_STROKE = 0.0875;
@@ -180,7 +241,8 @@ function setSimGrip(g) {
 
 const previewMat = new THREE.MeshStandardMaterial({ color: 0xe8e8e8, metalness: 0.1, roughness: 0.6 });
 const actualMat = new THREE.MeshStandardMaterial({ color: 0x3b82f6, transparent: true, opacity: 0.28, depthWrite: false });
-let preview = null, actual = null;
+const leaderMat = new THREE.MeshStandardMaterial({ color: 0x10b981, transparent: true, opacity: 0.42, depthWrite: false });
+let preview = null, actual = null, leaderGhost = null, aliciaReal = null, aliciaControlling = false;
 
 // ---------------- 拖动控件（目标 = 抓取中心的位姿） ----------------
 const target = new THREE.Object3D();
@@ -456,7 +518,9 @@ function onMessage(m) {
     // 0.1 秒里转了 0.2° 以上才算在动（读数抖动约 0.01°）；动起来以后 1 秒内小的挪动也跟（最后几毫米走得慢，
     // 原来每 0.1 秒不到 0.2° 就不跟了，目标停在离真机停下的地方还差几毫米）
     // 网页在驱动（执行轨迹、跟随、Q/E 带着真机转夹爪）时的运动不算“被挪动”（转夹爪时原来被当成外面挪的，目标被拉回真机、越转越慢）
-    const byPage = m.executing || following || m.jog_on || performance.now() < jogUntil;
+    aliciaControlling = !!(m.alicia && m.alicia.controlling);
+    if (m.alicia) renderAlicia(m.alicia, m.q);
+    const byPage = m.executing || following || m.jog_on || aliciaControlling || performance.now() < jogUntil;
     if (moved > 0.2 && !byPage) extUntil = performance.now() + 1000;
     const external = !byPage && (moved > 0.2 || (performance.now() < extUntil && moved > 0.02));
     if ((dragging || external) && m.pose && m.q && !playing) {
@@ -535,11 +599,18 @@ function onMessage(m) {
       planSeed = null;
       $('planinfo').textContent += '；下一条会换一组起点扰动和执行扰动（想先看就点“预览”）';
     }
+  } else if (m.type === 'model_status') {
+    renderModelStatus(m);
   } else if (m.type === 'policy') {
     $('polInfo').className = m.ok ? 'ok' : 'bad';
     $('polInfo').textContent = m.text;
     if (m.done || !m.ok) { $('solveinfo').className = m.ok ? 'ok' : 'bad'; $('solveinfo').textContent = m.text; }
   } else if (m.type === 'voice') {
+    if (m.status_msg) {
+      $('polVoiceInfo').className = m.ok ? 'muted' : 'bad';
+      $('polVoiceInfo').textContent = m.text;
+      return;
+    }
     // 按住说话：rec 是“开始录”的回执；松开后回来 zh（听到的中文）+ en（英文翻译）
     if (m.rec && m.ok) return;
     voicePending = false;
@@ -792,9 +863,10 @@ $('follow').onclick = () => {
   });
   // 最右边一列按钮，每节一个：点一下在左边打开那一节（按点的先后往下排），再点一下或点卡片标题上的 × 关掉。
   // 打开了哪几节存在浏览器里；第一次默认开相机画面、自动生成抓放、录制数据（2026-11-04 用户：避免杂乱）
-  const SHORT = { '相机外参标定': '外参标定', '目标（夹爪抓取中心）': '目标', '关节（逐个调）': '关节', '自动生成抓放': '自动生成',
+  const SHORT = { '示教臂遥操作': '示教臂', '相机外参标定': '外参标定', '目标（夹爪抓取中心）': '目标', '关节（逐个调）': '关节', '自动生成抓放': '自动生成',
                   '预览与执行': '预览执行' };
-  const DEFAULT_OPEN = ['相机画面', '自动生成抓放', '录制数据'];
+  const DEFAULT_OPEN = ['相机画面', '示教臂遥操作', '自动生成抓放', '录制数据'];
+  window._openTwinCard = (k) => { if (cards[k]) openCard(k); };
   const dock = $('dock'), cards = {};
   panel.querySelectorAll(':scope > h2').forEach((h) => {      // 把每个标题和后面的内容包成一张卡片
     const sec = document.createElement('div');
@@ -1196,7 +1268,16 @@ window.addEventListener('keydown', (e) => {
 (async () => {
   preview = await makeRobot(previewMat, true);
   actual = await makeRobot(actualMat, true);
-  scene.add(preview.root, actual.root);
+  leaderGhost = await makeRobot(leaderMat, true);
+  leaderGhost.root.visible = false;
+  scene.add(preview.root, actual.root, leaderGhost.root);
+  try {
+    aliciaReal = await makeAliciaRobot(aliciaRealMat);
+    aliciaReal.root.position.z = 0.004;
+    aliciaStand.add(aliciaReal.root);
+  } catch (err) {
+    console.warn('Alicia URDF load failed:', err);
+  }
   showSimGrip();
   showSpeeds();
   renderKeyframes();
@@ -1208,6 +1289,7 @@ let lastFrame = performance.now();
   lastFrame = now;
   if (preview) preview.update(dt);
   if (actual) actual.update(dt);
+  if (leaderGhost) leaderGhost.update(dt);
   renderer.render(scene, camera);
   requestAnimationFrame(loop);
 })();
@@ -1720,8 +1802,76 @@ $('polReplan').addEventListener('input', polShow);
 $('polMax').addEventListener('input', polShow);
 window.addEventListener('pageshow', polShow);     // 从缓存回来时 resetSliders 把滑块放回默认值，数字跟着刷新
 polShow();
-if (polStore('polAddr')) $('polAddr').value = polStore('polAddr');
+const savedAddr = polStore('polAddr');
+if (savedAddr && !/^172\.16\.230\.65:(8000|8100)$/.test(savedAddr)) $('polAddr').value = savedAddr;
+else { $('polAddr').value = '127.0.0.1:8100'; polStore('polAddr', '127.0.0.1:8100'); }
 if (polStore('polTask')) $('polTask').value = polStore('polTask');
+
+let whisperState = 'stopped';
+function renderModelStatus(m) {
+  if (Array.isArray(m.models) && m.models.length) {
+    const sel = $('polModel');
+    const sig = m.models.map((x) => `${x.id}:${x.label}`).join('|');
+    if (sel.dataset.sig !== sig) {
+      const prev = sel.value;
+      sel.innerHTML = m.models.map((x) => `<option value="${x.id}">${x.label}</option>`).join('');
+      if (m.models.some((x) => x.id === prev)) sel.value = prev;
+      sel.dataset.sig = sig;
+    }
+  }
+  const pol = m.policy || { state: 'stopped', msg: '已停止' };
+  const wh = m.whisper || { state: 'stopped', msg: '已停止' };
+  whisperState = wh.state;
+
+  const sBtn = $('polSrvStart');
+  const pBtn = $('polSrvStop');
+  if (pol.state === 'starting') {
+    sBtn.disabled = true; sBtn.textContent = '加载中…';
+  } else if (pol.state === 'ready') {
+    sBtn.disabled = true; sBtn.textContent = '模型已就绪';
+  } else {
+    sBtn.disabled = false; sBtn.textContent = '启动模型';
+  }
+  pBtn.disabled = (pol.state === 'stopped');
+
+  const wBtn = $('whisperToggle');
+  if (wh.state === 'starting') {
+    wBtn.disabled = true; wBtn.textContent = '语音加载中…'; wBtn.className = '';
+  } else if (wh.state === 'ready') {
+    wBtn.disabled = false; wBtn.textContent = '关闭语音'; wBtn.className = 'on';
+  } else {
+    wBtn.disabled = false; wBtn.textContent = '启动语音'; wBtn.className = '';
+  }
+
+  const gpuTxt = m.gpu ? ` · 显存空闲 ${(m.gpu.free_mb / 1024).toFixed(1)}/${(m.gpu.total_mb / 1024).toFixed(1)} GB` : '';
+  $('polSrvInfo').textContent = `策略模型：${pol.msg} · 语音：${wh.msg}${gpuTxt}`;
+  $('polSrvInfo').className = (pol.state === 'error' || wh.state === 'error') ? 'bad'
+    : (pol.state === 'ready' ? 'ok' : 'muted');
+}
+
+$('polSrvStart').addEventListener('click', () => {
+  $('polAddr').value = '127.0.0.1:8100';
+  polStore('polAddr', '127.0.0.1:8100');
+  $('polSrvStart').disabled = true;
+  $('polSrvStart').textContent = '加载中…';
+  $('polSrvInfo').className = 'muted';
+  $('polSrvInfo').textContent = '策略模型：正在启动容器…';
+  send({ type: 'model_start', model_id: $('polModel').value });
+});
+$('polSrvStop').addEventListener('click', () => {
+  $('polSrvStop').disabled = true;
+  send({ type: 'model_stop' });
+});
+$('whisperToggle').addEventListener('click', () => {
+  if (whisperState === 'ready' || whisperState === 'starting') {
+    $('whisperToggle').disabled = true;
+    send({ type: 'whisper_stop' });
+  } else {
+    $('whisperToggle').disabled = true;
+    $('whisperToggle').textContent = '语音加载中…';
+    send({ type: 'whisper_start' });
+  }
+});
 function polCfg() {
   polStore('polAddr', $('polAddr').value.trim());
   polStore('polTask', $('polTask').value.trim());
@@ -1787,3 +1937,185 @@ window.addEventListener('keydown', (e) => {
   if (voicePending) { startAfterVoice = true; $('polVoiceInfo').textContent = '正在识别翻译……识别完自动开始'; return; }
   send({ type: 'policy_start', ...polCfg() });
 });
+
+
+// ---------------- 示教臂遥操作对比与控制 ----------------
+let aliciaState = null;
+function buildAliciaTable() {
+  const tb = $('aliciaTable');
+  if (!tb || tb.children.length) return;
+  tb.innerHTML = [0, 1, 2, 3, 4, 5].map((i) => `
+    <tr>
+      <td>J${i + 1}</td>
+      <td data-c="eco">—</td>
+      <td data-c="ldr">—</td>
+      <td data-c="map">—</td>
+      <td><span class="alicia-delta" data-c="dif">—</span></td>
+      <td><input type="checkbox" data-alicia-dir="${i}" title="勾选表示第 ${i + 1} 轴映射反向 (-1)"></td>
+    </tr>`).join('');
+  tb.addEventListener('change', (e) => {
+    const inp = e.target.closest('input[data-alicia-dir]');
+    if (!inp || !aliciaState || !aliciaState.config) return;
+    const dirs = [...aliciaState.config.joint_dir];
+    dirs[+inp.dataset.aliciaDir] = inp.checked ? -1 : 1;
+    send({ type: 'alicia_config', cfg: { joint_dir: dirs } });
+  });
+}
+
+function renderAlicia(a, ecoQ) {
+  aliciaState = a;
+  buildAliciaTable();
+  const c = a.config || {};
+
+  // 1. 顶部 HUD 状态胶囊
+  const badge = $('aliciaBadge');
+  badge.hidden = false;
+  if (!a.connected) {
+    badge.className = 'aliciabadge bad';
+    badge.textContent = '示教臂：未连接';
+  } else if (a.controlling) {
+    badge.className = 'aliciabadge controlling';
+    badge.textContent = '● 示教臂操控中';
+  } else if (a.state_code === 'unsafe') {
+    badge.className = 'aliciabadge bad';
+    badge.textContent = '示教臂：姿态不安全';
+  } else if (a.state_code === 'uncalibrated') {
+    badge.className = 'aliciabadge warn';
+    badge.textContent = '示教臂：待标定';
+  } else if (a.ready) {
+    badge.className = 'aliciabadge ready';
+    badge.textContent = a.max_diff_deg !== null ? `示教臂：就绪 (Δ${a.max_diff_deg.toFixed(1)}°)` : '示教臂：就绪';
+  } else {
+    badge.className = 'aliciabadge warn';
+    badge.textContent = a.max_diff_deg !== null ? `示教臂：待对齐 (Δ${a.max_diff_deg.toFixed(1)}°)` : '示教臂：待标定';
+  }
+
+  // 2. 三维视图：旁侧真实示教臂模型 + ECO65 上映射目标虚影（未标定不显示虚影）
+  const qReal = a.leader_raw_q || a.leader_q;
+  const showReal = !!(a.connected && qReal && c.show_leader_real_3d !== false);
+  aliciaStand.visible = showReal;
+  aliciaStand.rotation.z = THREE.MathUtils.degToRad(c.base_yaw_deg || 0);
+  if (showReal && aliciaReal) {
+    aliciaReal.setJoints(qReal);
+    const ringCol = a.controlling ? 0x06b6d4 : (a.ready ? 0x10b981 : (a.state_code === 'unsafe' ? 0xef4444 : 0xf59e0b));
+    aliciaRingMat.color.setHex(ringCol);
+  }
+  const gMode = c.gripper_mode || 'threshold';
+  if (leaderGhost) {
+    const show = !!(a.connected && a.mapped_q && a.show_overlay_ghost);
+    leaderGhost.root.visible = show;
+    if (show) {
+      leaderGhost.setJoints(a.mapped_q);
+      leaderGhost.setGripper(gMode === 'analog' ? (a.trigger_open_frac ?? 1) : (a.gripper_cmd_closed ? 0 : 1));
+      const col = a.controlling ? 0x06b6d4 : (a.ready ? 0x10b981 : (a.state_code === 'unsafe' ? 0xef4444 : 0xf59e0b));
+      leaderMat.color.setHex(col);
+    }
+  }
+
+  // 3. 面板硬件胶囊与横幅
+  $('aliciaConn').textContent = a.connected ? `已连 ${a.sn || ''} (${a.fps}Hz)` : '示教臂：未连接';
+  $('aliciaHandle').textContent = `按键：${a.sync_pressed ? '左键同步' : (a.locked ? '右键锁止' : '松开')}`;
+  $('aliciaGrip').textContent = gMode === 'analog'
+    ? `扳机：${((a.trigger_open_frac ?? 1) * 100).toFixed(0)}% 开`
+    : `夹爪：${a.gripper_cmd_closed ? '触发闭合' : '触发张开'} (${((a.trigger_open_frac ?? 1) * 100).toFixed(0)}%)`;
+  const maxT = (a.temps && a.temps.length) ? Math.max(...a.temps) : null;
+  $('aliciaTemp').textContent = maxT !== null ? `最高 ${maxT}°C` : '温度：—';
+
+  const banner = $('aliciaBanner');
+  banner.textContent = a.banner || '—';
+  banner.className = 'alicia-banner ' + (
+    a.controlling ? 'controlling' : (a.ready ? 'ok' : ((a.state_code === 'unsafe' || !a.connected) ? 'bad' : 'warn'))
+  );
+  $('aliciaHint').textContent = a.hint || a.control_msg || '';
+
+  // 4. 控制按钮状态
+  const tog = $('aliciaToggle');
+  tog.textContent = a.enabled ? '关闭遥操' : '开启遥操';
+  tog.className = a.enabled ? 'danger' : 'primary';
+  $('aliciaCalib').disabled = !a.connected;
+  $('aliciaAlignMove').disabled = !a.connected || !c.calibrated || a.state_code === 'unsafe';
+  $('aliciaUnlock').disabled = !a.connected;
+  $('aliciaLock').disabled = !a.connected;
+
+  // 5. 配置控件同步（聚焦时不打断用户输入）
+  if (document.activeElement !== $('aliciaMode') && c.mode) $('aliciaMode').value = c.mode;
+  if (document.activeElement !== $('aliciaBaseYaw') && c.base_yaw_deg !== undefined) $('aliciaBaseYaw').value = String(Math.round(c.base_yaw_deg));
+  if (document.activeElement !== $('aliciaGripMode') && c.gripper_mode) $('aliciaGripMode').value = c.gripper_mode;
+  if (document.activeElement !== $('aliciaBtnReq')) $('aliciaBtnReq').checked = !!c.require_handle_sync_btn;
+  if (document.activeElement !== $('aliciaHighFollow')) $('aliciaHighFollow').checked = !!c.high_follow;
+  if (document.activeElement !== $('aliciaSyncGrip')) $('aliciaSyncGrip').checked = !!c.sync_gripper;
+  if (document.activeElement !== $('aliciaShowReal3D')) $('aliciaShowReal3D').checked = c.show_leader_real_3d !== false;
+  if (document.activeElement !== $('aliciaShow3D')) $('aliciaShow3D').checked = c.show_leader_3d !== false;
+  if (document.activeElement !== $('aliciaThresh') && c.align_threshold_deg !== undefined) {
+    $('aliciaThresh').value = c.align_threshold_deg;
+    $('aliciaThreshVal').textContent = Math.round(c.align_threshold_deg);
+  }
+  if (document.activeElement !== $('aliciaSpeed') && c.max_speed_deg_s !== undefined) {
+    $('aliciaSpeed').value = c.max_speed_deg_s;
+    $('aliciaSpeedVal').textContent = Math.round(c.max_speed_deg_s);
+    $('aliciaWristSpeedVal').textContent = Math.round(Math.min(180, c.max_speed_deg_s * 1.6));
+  }
+  if (document.activeElement !== $('aliciaEma') && c.ema_alpha !== undefined) {
+    const pct = Math.round(c.ema_alpha * 100);
+    $('aliciaEma').value = pct;
+    $('aliciaEmaVal').textContent = pct;
+  }
+
+  // 6. 六轴实时对比表
+  const rows = $('aliciaTable').children;
+  for (let i = 0; i < 6; i++) {
+    const tr = rows[i];
+    if (!tr) continue;
+    const eq = ecoQ ? ecoQ[i] : null;
+    const lq = a.leader_q ? a.leader_q[i] : null;
+    const mq = a.mapped_q ? a.mapped_q[i] : null;
+    const df = a.diff_deg ? a.diff_deg[i] : null;
+    const ok = a.per_joint_ok ? a.per_joint_ok[i] : false;
+    tr.querySelector('[data-c="eco"]').textContent = eq !== null ? eq.toFixed(1) + '°' : '—';
+    tr.querySelector('[data-c="ldr"]').textContent = lq !== null ? lq.toFixed(1) + '°' : '—';
+    tr.querySelector('[data-c="map"]').textContent = mq !== null ? mq.toFixed(1) + '°' : '—';
+    const dEl = tr.querySelector('[data-c="dif"]');
+    if (df !== null) {
+      dEl.textContent = (df >= 0 ? '+' : '') + df.toFixed(1) + '°';
+      dEl.className = 'alicia-delta ' + (ok ? 'ok' : 'bad');
+    } else {
+      dEl.textContent = '—';
+      dEl.className = 'alicia-delta';
+    }
+    const dirBox = tr.querySelector('input[data-alicia-dir]');
+    if (dirBox && c.joint_dir && document.activeElement !== dirBox) {
+      dirBox.checked = c.joint_dir[i] < 0;
+    }
+  }
+}
+
+$('aliciaBadge').addEventListener('click', () => {
+  if (window._openTwinCard) window._openTwinCard('示教臂遥操作');
+});
+$('aliciaToggle').addEventListener('click', () => {
+  const next = !(aliciaState && aliciaState.enabled);
+  send({ type: 'alicia_enable', on: next });
+});
+$('aliciaCalib').addEventListener('click', () => send({ type: 'alicia_calibrate' }));
+$('aliciaAlignMove').addEventListener('click', () => send({ type: 'alicia_align_move' }));
+$('aliciaUnlock').addEventListener('click', () => send({ type: 'alicia_torque', on: false }));
+$('aliciaLock').addEventListener('click', () => send({ type: 'alicia_torque', on: true }));
+$('aliciaResetUrdf').addEventListener('click', () => send({ type: 'alicia_config', cfg: { reset_urdf_defaults: true } }));
+$('aliciaMode').addEventListener('change', () => send({ type: 'alicia_config', cfg: { mode: $('aliciaMode').value } }));
+$('aliciaBaseYaw').addEventListener('change', () => send({ type: 'alicia_config', cfg: { base_yaw_deg: +$('aliciaBaseYaw').value } }));
+$('aliciaGripMode').addEventListener('change', () => send({ type: 'alicia_config', cfg: { gripper_mode: $('aliciaGripMode').value } }));
+$('aliciaBtnReq').addEventListener('change', () => send({ type: 'alicia_config', cfg: { require_handle_sync_btn: $('aliciaBtnReq').checked } }));
+$('aliciaHighFollow').addEventListener('change', () => send({ type: 'alicia_config', cfg: { high_follow: $('aliciaHighFollow').checked } }));
+$('aliciaSyncGrip').addEventListener('change', () => send({ type: 'alicia_config', cfg: { sync_gripper: $('aliciaSyncGrip').checked } }));
+$('aliciaShowReal3D').addEventListener('change', () => send({ type: 'alicia_config', cfg: { show_leader_real_3d: $('aliciaShowReal3D').checked } }));
+$('aliciaShow3D').addEventListener('change', () => send({ type: 'alicia_config', cfg: { show_leader_3d: $('aliciaShow3D').checked } }));
+$('aliciaThresh').addEventListener('input', () => { $('aliciaThreshVal').textContent = $('aliciaThresh').value; });
+$('aliciaThresh').addEventListener('change', () => send({ type: 'alicia_config', cfg: { align_threshold_deg: +$('aliciaThresh').value } }));
+$('aliciaSpeed').addEventListener('input', () => {
+  const s = +$('aliciaSpeed').value;
+  $('aliciaSpeedVal').textContent = s;
+  $('aliciaWristSpeedVal').textContent = Math.round(Math.min(180, s * 1.6));
+});
+$('aliciaSpeed').addEventListener('change', () => send({ type: 'alicia_config', cfg: { max_speed_deg_s: +$('aliciaSpeed').value } }));
+$('aliciaEma').addEventListener('input', () => { $('aliciaEmaVal').textContent = $('aliciaEma').value; });
+$('aliciaEma').addEventListener('change', () => send({ type: 'alicia_config', cfg: { ema_alpha: +$('aliciaEma').value / 100 } }));

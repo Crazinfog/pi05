@@ -32,7 +32,7 @@ sys.path.insert(0, os.path.join(HERE, "train"))          # eco65_io：训练和�
 import eco65_io  # noqa: E402
 from openpi_client import msgpack_numpy  # noqa: E402   # openpi 自带的消息格式（从台式机 ~/openpi 拷过来的，没改）
 
-DEFAULT_ADDR = "172.16.230.65:8000"
+DEFAULT_ADDR = "127.0.0.1:8100"
 DEFAULT_TASK = "put the red cube on the plate"
 FPS = 15                    # 训练数据的帧率：一段 15 步 = 1 秒
 H = 15                      # 模型一次给多少步（pi05_eco65_red_plate_lora 的 action_horizon）

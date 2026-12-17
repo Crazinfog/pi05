@@ -148,7 +148,7 @@ class Recorder:
     """后台线程按 FPS 取一帧：两台相机最新的画面 + 机械臂实际状态 + 指令。stop(save=True) 时一次写成 HDF5。
 
     robot：teleop.RealmanRobot（read_state、gripper_closed、gripper）；cams：{"scene": DepthCamera, "wrist": DepthCamera}；
-    command：一个函数，返回 (指令关节角 度, 夹爪指令合上?) 或 None（没有在发指令）。"""
+    command：一个函数，返回 (指令关节角度, 是否闭合, [关节发送值], [连续夹爪开度]) 或 None。"""
 
     def __init__(self, robot, cams, command):
         self.robot, self.cams, self.command = robot, cams, command
@@ -196,12 +196,17 @@ class Recorder:
         cmd = self.command()        # (录成动作的关节角, 夹爪合上?, [实际发出去的关节角]) 或 None
         if cmd is not None:
             q_cmd, closed_cmd = cmd[0], cmd[1]
-            q_sent = cmd[2] if len(cmd) > 2 else q_cmd
+            q_sent = cmd[2] if len(cmd) > 2 and np.ndim(cmd[2]) else q_cmd
+            grip_action = float(np.clip(cmd[3], 0.0, 1.0)) if len(cmd) > 3 and cmd[3] is not None else (
+                float(np.clip(cmd[2], 0.0, 1.0)) if len(cmd) > 2 and cmd[2] is not None and not np.ndim(cmd[2])
+                else (0.0 if closed_cmd else 1.0)
+            )
         else:
             q_cmd, closed_cmd = st[1], self.robot.gripper_closed
             q_sent = q_cmd
+            grip_action = 0.0 if closed_cmd else 1.0
         fr = {"t": now, "q": np.radians(np.asarray(st[1], float)), "pose": np.asarray(st[2][:6], float), "grip": width,
-              "act": np.r_[np.radians(np.asarray(q_cmd, float)), 0.0 if closed_cmd else 1.0],
+              "act": np.r_[np.radians(np.asarray(q_cmd, float)), grip_action],
               "sent": np.radians(np.asarray(q_sent, float)), "img": {}, "img_t": {}, "depth": {}}
         for name, cam in self.cams.items():
             lat = cam.latest if cam is not None else None
